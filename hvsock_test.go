@@ -9,9 +9,11 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -554,6 +556,34 @@ func TestHvSockDialContext(t *testing.T) {
 		t.Fatal("dial should not have finished")
 	}
 	u.Is(err, context.Canceled, "dial was not canceled")
+}
+
+func TestHvSockPendingIOCancellation(t *testing.T) {
+	u := newUtil(t)
+	l, _ := serverListen(u)
+	sock, err := newHVSocket()
+	u.Must(err, "could not create accept socket")
+	defer sock.Close()
+	c, err := l.sock.prepareIO()
+	u.Must(err, "could not prepare listener I/O")
+	defer l.sock.wg.Done()
+
+	// Unlike a loopback ConnectEx, AcceptEx stays pending without a peer.
+	const addrlen = uint32(16 + unsafe.Sizeof(rawHvsockAddr{}))
+	var addrbuf [addrlen * 2]byte
+	var bytes uint32
+	err = windows.AcceptEx(l.sock.handle, sock.handle, &addrbuf[0], 0 /* rxdatalen */, addrlen, addrlen, &bytes, &c.o)
+	u.Is(err, windows.ERROR_IO_PENDING, "expected a pending accept")
+
+	// Close the listener if cancellation fails to wake the wait.
+	timer := time.AfterFunc(5*time.Second, func() { l.Close() })
+	defer timer.Stop()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = l.sock.asyncIOContext(ctx, c, nil, bytes, err)
+	runtime.KeepAlive(&addrbuf)
+	u.Is(err, context.Canceled, "pending accept was not canceled")
 }
 
 func TestHvSockAcceptClose(t *testing.T) {

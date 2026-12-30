@@ -184,11 +184,15 @@ func ioCompletionProcessor(h windows.Handle) {
 	}
 }
 
-// todo: helsaawy - create an asyncIO version that takes a context
-
 // asyncIO processes the return value from ReadFile or WriteFile, blocking until
 // the operation has actually completed.
 func (f *win32File) asyncIO(c *ioOperation, d *deadlineHandler, bytes uint32, err error) (int, error) {
+	return f.asyncIOContext(context.Background(), c, d, bytes, err)
+}
+
+// asyncIOContext also cancels pending I/O when ctx is done. Even after
+// cancellation, the operation must complete before its storage can be reused.
+func (f *win32File) asyncIOContext(ctx context.Context, c *ioOperation, d *deadlineHandler, bytes uint32, err error) (int, error) {
 	if err != windows.ERROR_IO_PENDING { //nolint:errorlint // err is Errno
 		return int(bytes), err
 	}
@@ -205,6 +209,7 @@ func (f *win32File) asyncIO(c *ioOperation, d *deadlineHandler, bytes uint32, er
 	}
 
 	var r ioResult
+	var cancelErr error
 	select {
 	case r = <-c.ch:
 		err = r.err
@@ -218,11 +223,16 @@ func (f *win32File) asyncIO(c *ioOperation, d *deadlineHandler, bytes uint32, er
 			err = wsaGetOverlappedResult(f.handle, &c.o, &bytes, false, &flags)
 		}
 	case <-timeout:
+		cancelErr = ErrTimeout
+	case <-ctx.Done():
+		cancelErr = ctx.Err()
+	}
+	if cancelErr != nil {
 		_ = cancelIoEx(f.handle, &c.o)
 		r = <-c.ch
 		err = r.err
 		if err == windows.ERROR_OPERATION_ABORTED { //nolint:errorlint // err is Errno
-			err = ErrTimeout
+			err = cancelErr
 		}
 	}
 
