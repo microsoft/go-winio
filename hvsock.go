@@ -359,7 +359,11 @@ func (d *HvsockDialer) Dial(ctx context.Context, addr *HvsockAddr) (conn *Hvsock
 			0,   // sendDataLen
 			&bytes,
 			(*windows.Overlapped)(unsafe.Pointer(&c.o)))
-		_, err = sock.asyncIO(c, nil, bytes, err)
+		_, err = sock.asyncIOContext(ctx, c, nil, bytes, err)
+		// Cancellation can race with a successful or retryable completion.
+		if err := ctx.Err(); err != nil {
+			return nil, conn.opErr(op, err)
+		}
 		if i < d.Retries && canRedial(err) {
 			if err = d.redialWait(ctx); err == nil {
 				continue
@@ -390,7 +394,7 @@ func (d *HvsockDialer) Dial(ctx context.Context, addr *HvsockAddr) (conn *Hvsock
 	}
 	conn.local.fromRaw(&sal)
 
-	// one last check for timeout, since asyncIO doesn't check the context
+	// The context may have expired during socket setup.
 	if err = ctx.Err(); err != nil {
 		return nil, conn.opErr(op, err)
 	}
